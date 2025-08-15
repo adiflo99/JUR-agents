@@ -1,0 +1,302 @@
+# Project layout (copy these files as shown)
+
+```
+.
+├── api
+│   ├── dispatch.ts
+│   ├── status.ts
+│   └── result.ts
+├── lib
+│   ├── orchestrator.ts
+│   ├── store.ts
+│   ├── agents
+│   │   ├── intake.ts
+│   │   ├── analyst.ts
+│   │   ├── writer.ts
+│   │   └── reviewer.ts
+│   └── types.ts
+├── package.json
+├── tsconfig.json
+├── vercel.json
+├── .env.example
+└── README.md
+```
+
+---
+
+## package.json
+```json
+{
+  "name": "multi-agent-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vercel dev",
+    "build": "echo 'Vercel builds serverless functions from /api'",
+    "start": "node"
+  },
+  "dependencies": {
+    "openai": "^4.52.0",
+    "zod": "^3.23.8",
+    "uuid": "^9.0.1"
+  },
+  "engines": { "node": ">=20" }
+}
+```
+
+## tsconfig.json
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Node",
+    "strict": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["api", "lib"]
+}
+```
+
+## vercel.json
+```json
+{
+  "functions": {
+    "api/*.ts": { "runtime": "nodejs20.x", "memory": 512, "maxDuration": 30 }
+  }
+}
+```
+
+## .env.example
+```
+# Required
+OPENAI_API_KEY=sk-...
+ADMIN_TOKEN=change-me-please-32chars
+
+# Optional metadata fields you might want to propagate from clients
+ALLOWED_ORIGIN=https://your-frontend.example.com
+```
+
+## lib/types.ts
+```ts
+export type JobStatus = "queued" | "running" | "done" | "error";
+
+export interface DispatchInput {
+  objective: string;            // e.g., "Summarize a policy", "Draft DPIA outline"
+  context?: string;             // free text context
+  inputs?: Record<string, any>; // structured inputs if needed
+}
+
+export interface JobRecord {
+  id: string;
+  createdAt: number;
+  status: JobStatus;
+  error?: string;
+  result?: any;
+  logs: string[];
+  objective: string;
+}
+```
+
+## lib/store.ts (in‑memory; replace with Redis/Postgres for production)
+```ts
+import type { JobRecord, JobStatus } from "./types";
+
+const db = new Map<string, JobRecord>();
+
+export function createJob(j: JobRecord) { db.set(j.id, j); }
+export function getJob(id: string) { return db.get(id); }
+export function setStatus(id: string, status: JobStatus) {
+  const j = db.get(id); if (j) j.status = status;
+}
+export function appendLog(id: string, line: string) {
+  const j = db.get(id); if (j) j.logs.push(`[${new Date().toISOString()}] ${line}`);
+}
+export function setResult(id: string, result: any) { const j = db.get(id); if (j) j.result = result; }
+export function setError(id: string, err: string) { const j = db.get(id); if (j) { j.status = "error"; j.error = err; } }
+```
+
+## lib/agents/intake.ts
+```ts
+import OpenAI from "openai";
+import { appendLog } from "../store";
+
+export async function intake(client: OpenAI, jobId: string, objective: string, context?: string) {
+  appendLog(jobId, `Intake started`);
+  const msg = [
+    { role: "system", content: "You are the Intake Agent. Clarify the request and produce a short execution plan with 2-4 steps and required data fields. Always be concise." },
+    { role: "user", content: `Objective: ${objective}\nContext: ${context ?? "-"}` }
+  ];
+  const r = await client.chat.completions.create({ model: process.env.MODEL_PRIMARY ?? "gpt-4o-mini", messages: msg, temperature: 0 });
+  const plan = r.choices[0]?.message?.content ?? "No plan";
+  appendLog(jobId, `Intake plan: ${plan}`);
+  return plan;
+}
+```
+
+## lib/agents/analyst.ts
+```ts
+import OpenAI from "openai";
+import { appendLog } from "../store";
+
+export async function analyst(client: OpenAI, jobId: string, objective: string, plan: string, context?: string) {
+  appendLog(jobId, `Analyst started`);
+  const msg = [
+    { role: "system", content: "You are the Analyst Agent. Execute the plan step-by-step. Cite key points and structure findings as bullet points." },
+    { role: "user", content: `Objective: ${objective}\nPlan: ${plan}\nContext: ${context ?? "-"}` }
+  ];
+  const r = await client.chat.completions.create({ model: process.env.MODEL_PRIMARY ?? "gpt-4o-mini", messages: msg, temperature: 0 });
+  const analysis = r.choices[0]?.message?.content ?? "No analysis";
+  appendLog(jobId, `Analyst output ready`);
+  return analysis;
+}
+```
+
+## lib/agents/writer.ts
+```ts
+import OpenAI from "openai";
+import { appendLog } from "../store";
+
+export async function writer(client: OpenAI, jobId: string, objective: string, analysis: string) {
+  appendLog(jobId, `Writer started`);
+  const msg = [
+    { role: "system", content: "You are the Writer Agent. Produce a polished deliverable (Markdown). Use clear headings and a short executive summary." },
+    { role: "user", content: `Objective: ${objective}\nAnalysis notes:\n${analysis}` }
+  ];
+  const r = await client.chat.completions.create({ model: process.env.MODEL_PRIMARY ?? "gpt-4o-mini", messages: msg, temperature: 0 });
+  const doc = r.choices[0]?.message?.content ?? "No document";
+  appendLog(jobId, `Writer output ready`);
+  return doc;
+}
+```
+
+## lib/agents/reviewer.ts
+```ts
+import OpenAI from "openai";
+import { appendLog } from "../store";
+
+export async function reviewer(client: OpenAI, jobId: string, doc: string) {
+  appendLog(jobId, `Reviewer started`);
+  const msg = [
+    { role: "system", content: "You are the Reviewer Agent. Check for hallucinations, weak claims, and missing assumptions. Output a short checklist with pass/fail and 3 improvements." },
+    { role: "user", content: doc }
+  ];
+  const r = await client.chat.completions.create({ model: process.env.MODEL_PRIMARY ?? "gpt-4o-mini", messages: msg, temperature: 0 });
+  const review = r.choices[0]?.message?.content ?? "No review";
+  appendLog(jobId, `Review ready`);
+  return review;
+}
+```
+
+## lib/orchestrator.ts
+```ts
+import OpenAI from "openai";
+import { v4 as uuid } from "uuid";
+import { createJob, setStatus, setResult, setError, appendLog } from "./store";
+import type { DispatchInput, JobRecord } from "./types";
+import { intake } from "./agents/intake";
+import { analyst } from "./agents/analyst";
+import { writer } from "./agents/writer";
+import { reviewer } from "./agents/reviewer";
+
+export async function dispatch(payload: DispatchInput) {
+  const id = uuid();
+  const job: JobRecord = { id, createdAt: Date.now(), status: "queued", logs: [], objective: payload.objective };
+  createJob(job);
+  // Fire-and-forget execution (no queue here; on Vercel, executions are short). In production, use a queue.
+  run(id, payload).catch(e => console.error(e));
+  return { id };
+}
+
+async function run(id: string, payload: DispatchInput) {
+  try {
+    setStatus(id, "running");
+    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+    const plan = await intake(client, id, payload.objective, payload.context);
+    const analysis = await analyst(client, id, payload.objective, plan, payload.context);
+    const doc = await writer(client, id, payload.objective, analysis);
+    const review = await reviewer(client, id, doc);
+
+    const result = { plan, analysis, doc, review };
+    setResult(id, result);
+    setStatus(id, "done");
+    appendLog(id, "Job finished successfully");
+  } catch (e: any) {
+    setError(id, e?.message ?? String(e));
+  }
+}
+```
+
+## api/dispatch.ts
+```ts
+import { dispatch } from "../lib/orchestrator";
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
+  const auth = req.headers["x-admin-token"]; if (process.env.ADMIN_TOKEN && auth !== process.env.ADMIN_TOKEN) return res.status(401).json({ error: "Unauthorized" });
+  const { objective, context, inputs } = req.body ?? {};
+  if (!objective) return res.status(400).json({ error: "Missing objective" });
+  const r = await dispatch({ objective, context, inputs });
+  return res.status(202).json(r);
+}
+```
+
+## api/status.ts
+```ts
+import { getJob } from "../lib/store";
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const id = (req.query.id as string) || "";
+  if (!id) return res.status(400).json({ error: "Missing id" });
+  const job = getJob(id);
+  if (!job) return res.status(404).json({ error: "Not found" });
+  return res.json({ id: job.id, status: job.status, error: job.error, logs: job.logs });
+}
+```
+
+## api/result.ts
+```ts
+import { getJob } from "../lib/store";
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  const id = (req.query.id as string) || "";
+  if (!id) return res.status(400).json({ error: "Missing id" });
+  const job = getJob(id);
+  if (!job) return res.status(404).json({ error: "Not found" });
+  if (job.status !== "done") return res.status(409).json({ error: "Not ready", status: job.status });
+  return res.json(job.result);
+}
+```
+
+## README.md (how to run)
+```md
+# Multi-Agent Orchestrator (Standalone)
+
+Agnostic orchestrator with simple REST API. Works as a Vercel Serverless project or on any Node runtime.
+
+## Endpoints
+- POST /api/dispatch  (body: { objective, context?, inputs? })  → { id }
+- GET  /api/status?id=JOB_ID  → { id, status, error?, logs[] }
+- GET  /api/result?id=JOB_ID  → { plan, analysis, doc, review }
+
+## Environment
+- OPENAI_API_KEY (required)
+- ADMIN_TOKEN (required – pass as `x-admin-token` header on /dispatch)
+
+## Local dev
+1. `cp .env.example .env` and fill values.
+2. `npm i`
+3. `npx vercel dev` (requires `vercel` CLI) or deploy directly to Vercel.
+
+## Notes
+- Store is in-memory; use Redis/Postgres in production.
+- Replace MODEL via env `MODEL_PRIMARY` if needed.
+- Add your own agents in `lib/agents/*` and chain them in `lib/orchestrator.ts`.
